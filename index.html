@@ -991,7 +991,14 @@ body.just-uploading label.btn:has(>input[type=file]),body.just-uploading button[
 <label id="weekWrap" style="display:none">Début de période<input type="date" id="weekStart"></label><label id="weekCountWrap" style="display:none">Nombre de semaines<input type="number" id="weekCount" value="6" min="1" max="52"></label>
 <label>Garde de jour<select id="makeJ"><option>Oui</option><option>Non</option></select></label>
 <label>Garde de nuit<select id="makeN"><option>Oui</option><option>Non</option></select></label>
-</div><br>
+</div>
+<div class="admin-only" style="margin-top:12px;padding:10px 12px;border:1px solid #d8dee9;border-radius:10px"><b>Règles de génération</b>
+<div class="grid" style="margin-top:8px">
+<label>Écart minimum entre deux gardes (jours)<input type="number" id="ruleMinRest" min="2" max="14" value="7" onchange="saveGenRules()"></label>
+<label>Début du suivi de l'équité<input type="date" id="ruleEquityStart" value="2027-01-01" onchange="saveGenRules()"></label>
+<label>Alerte si l'écart de points dépasse<input type="number" id="ruleSpreadWarn" min="0" max="20" value="3" onchange="saveGenRules()"></label>
+</div>
+<small>Écart minimum : si la couverture est impossible, le générateur le réduit (jamais sous 2 jours) et le signale. Équité : comptée à partir de la date de début du suivi (les dates d'intégration restent respectées).</small></div><br>
 <button class="btn primary" onclick="generate()">⚙ Générer automatiquement</button>
 <button class="btn" onclick="generate()">↻ Régénérer (autre répartition)</button>
 <button class="btn" onclick="openTab('planning')">Voir le planning</button>
@@ -1027,6 +1034,7 @@ body.just-uploading label.btn:has(>input[type=file]),body.just-uploading button[
 <div class="actions doctor-only" style="margin-top:10px"><label style="min-width:360px">Plannings validés<select id="doctorHistorySelect" onchange="showDoctorValidatedPlanning()"></select></label><button class="btn primary" onclick="showDoctorValidatedPlanning()">Afficher</button><button id="doctorPdfBtn" class="btn" type="button" onclick="exportDoctorValidatedPlanningPDF()">📄 Exporter PDF</button></div>
 <div id="doctorPlanningNotice" class="hint doctor-only" style="margin-top:10px"></div>
 <div id="planningTable" style="margin-top:15px"></div>
+<div id="planningBalance" class="admin-only"></div>
 <div id="oncallSection" class="oncall-section" aria-labelledby="oncallTitle">
 <div id="oncallDisplay"></div>
 <div class="actions" style="margin-top:10px"><button type="button" class="btn small" onclick="openTab('oncall')">🚑 Voir toutes les astreintes</button></div>
@@ -1568,6 +1576,8 @@ function addAbsence(){
       const problem=validateFixedGuard(doctor,date);
       if(problem)return alert(problem+"\n\nLa garde G/F n'a pas été enregistrée.");
     }
+    const gapWarn=fixedGuardGapWarnings(doctor,dates);
+    if(gapWarn.length&&!confirm(`⚠ Écart inférieur à ${genRule("minRestDays")} jours avec une autre garde :\n\n${gapWarn.join("\n")}\n\nEnregistrer quand même ?`))return;
     const now=Date.now();dates.forEach(date=>state.fixed.push({doctor,date,type,createdAt:now}));
   }else{
     if(state.absences.some(a=>a.doctor===doctor&&a.start===start&&a.end===end&&a.type===type))return alert("Cette saisie existe déjà.");
@@ -1871,6 +1881,179 @@ function specialFixedBlock(doc,date){
   }
   return false;
 }
+/* ===== Règles de génération (réglables dans « Générer le planning ») ===== */
+let genGapOverride=null;   // écart (jours) imposé pendant une génération (repli progressif)
+let genNeighborGuards=[];  // gardes validées des mois voisins : écart respecté aussi aux limites du mois
+function genRule(key){
+  const st=state.settings||{};
+  if(key==="minRestDays"){const v=Math.round(Number(st.minRestDays));return Number.isFinite(v)&&v>=2&&v<=14?v:7;}
+  if(key==="equityTrackingStart"){return normalizeDateKey(st.equityTrackingStart)||"2027-01-01";}
+  if(key==="spreadWarn"){const v=Number(st.spreadWarn);return Number.isFinite(v)&&v>=0&&v<=20?v:3;}
+  return null;
+}
+function currentMinGap(){return genGapOverride!==null?genGapOverride:genRule("minRestDays");}
+function gapConflict(doc,date,planning,gap){
+  // Vrai si le médecin a une autre garde (générée, saisie G/F, ou d'un mois voisin validé)
+  // à moins de `gap` jours de `date`, avant ou après. Le même jour est traité ailleurs.
+  const t=date.getTime(), name=doc.name;
+  const tooClose=ds=>{const dt=dateFromISO(ds);if(!dt)return false;const n=Math.round(Math.abs(dt.getTime()-t)/86400000);return n>0&&n<gap;};
+  for(const x of Object.values(planning||{}).flat()){ if(x?.doctor===name&&x.date&&tooClose(x.date))return true; }
+  for(const x of (state.fixed||[])){ if(x?.doctor===name&&x.date&&tooClose(x.date))return true; }
+  for(const x of genNeighborGuards){ if(x.doctor===name&&tooClose(x.date))return true; }
+  return false;
+}
+function collectNeighborGuards(per){
+  const out=[], a=new Date(per.start), b=new Date(per.end);
+  a.setDate(a.getDate()-14); b.setDate(b.getDate()+14);
+  const aK=iso(a), bK=iso(b), sK=iso(per.start), eK=iso(per.end);
+  for(const [key,h] of Object.entries(state.planningHistory||{})){
+    if(!h||!isHistoryConfirmed(key,h))continue;
+    const take=x=>{
+      if(!x?.doctor||!x.date||!["J","N","G","F"].includes(x.type))return;
+      const k=normalizeDateKey(x.date);
+      if(k&&k>=aK&&k<=bK&&(k<sK||k>eK))out.push({doctor:x.doctor,date:k});
+    };
+    Object.values(h.planning||{}).flat().forEach(take);
+    (h.fixed||[]).forEach(take);
+  }
+  return out;
+}
+function closeGuardPairs(src,per,threshold){
+  const a=iso(per.start), b=iso(per.end), by={};
+  const add=x=>{
+    if(!x?.doctor||!x.date||x.date<a||x.date>b||!["J","N","G","F"].includes(x.type))return;
+    (by[x.doctor]=by[x.doctor]||[]).push({date:x.date,type:x.type});
+  };
+  Object.values(src.planning||{}).flat().forEach(add);
+  (src.fixed||[]).filter(x=>["G","F"].includes(x.type)).forEach(add);
+  const out=[];
+  for(const [doctor,list] of Object.entries(by)){
+    list.sort((p,q)=>p.date<q.date?-1:p.date>q.date?1:0);
+    for(let i=1;i<list.length;i++){
+      const p=list[i-1], q=list[i];
+      const n=Math.round((dateFromISO(q.date)-dateFromISO(p.date))/86400000);
+      if(n<=0||n>=threshold)continue;
+      if(n===1&&p.type===q.type&&(p.type==="G"||p.type==="F"))continue; // week-end / férié complet
+      out.push({doctor,from:p.date,to:q.date,days:n});
+    }
+  }
+  return out.sort((x,y)=>x.days-y.days||(x.from<y.from?-1:1));
+}
+/* ===== Variété des gardes (préférences souples, jamais bloquantes) ===== */
+const VARIETY_W=500, SEVEN_W=80, COUNT_W=250;
+const _wdMemo={};
+function wdOf(ds){ if(_wdMemo[ds]===undefined){const d=dateFromISO(ds);_wdMemo[ds]=d?d.getDay():-1;} return _wdMemo[ds]; }
+function guardCap(doc){ return String(doc?.shift||"BOTH").toUpperCase()==="J"?4:3; }
+function periodFixedByDoc(per,list){
+  const a=iso(per.start), b=iso(per.end), out={};
+  (list||[]).forEach(x=>{ if(x?.doctor&&x.date&&x.date>=a&&x.date<=b&&["G","F"].includes(x.type)) (out[x.doctor]=out[x.doctor]||[]).push({date:x.date,type:x.type}); });
+  return out;
+}
+function guardEventCount(cells,fixedList){
+  // Nombre de gardes « vécues » : un week-end G+G ou un férié sur deux jours consécutifs compte pour une seule garde.
+  let n=cells.length;
+  const fx=(fixedList||[]).map(x=>x.date).sort();
+  for(let i=0;i<fx.length;i++){
+    if(i>0&&Math.round((dateFromISO(fx[i])-dateFromISO(fx[i-1]))/86400000)===1)continue;
+    n++;
+  }
+  return n;
+}
+function maxSameWeekday(cells){
+  const c={}; let m=0;
+  for(const x of cells){const w=wdOf(x.date); c[w]=(c[w]||0)+1; if(c[w]>m)m=c[w];}
+  return m;
+}
+function personalLoadCost(doc,cells,fixedList){
+  // Coût de « variété » d'un médecin : 3 gardes ou plus le même jour de la semaine,
+  // gardes J/N à exactement 7 jours (même jour d'une semaine à l'autre), trop de gardes.
+  let cost=0; const byWd={};
+  const sorted=cells.slice().sort((p,q)=>p.date<q.date?-1:p.date>q.date?1:0);
+  for(const x of sorted){const w=wdOf(x.date); byWd[w]=(byWd[w]||0)+1;}
+  for(const w of Object.keys(byWd)) if(byWd[w]>=3) cost+=(byWd[w]-2)*VARIETY_W;
+  for(let i=1;i<sorted.length;i++){
+    if(Math.round((dateFromISO(sorted[i].date)-dateFromISO(sorted[i-1].date))/86400000)===7) cost+=SEVEN_W;
+  }
+  const ev=guardEventCount(cells,fixedList), cap=guardCap(doc);
+  if(ev>cap) cost+=(ev-cap)*COUNT_W;
+  return cost;
+}
+function sameWeekdayCount(doc,date,planning){
+  const w=date.getDay(); let n=0;
+  for(const x of Object.values(planning||{}).flat()){
+    if(x?.doctor===doc.name&&(x.type==="J"||x.type==="N")&&x.date&&wdOf(x.date)===w)n++;
+  }
+  return n;
+}
+function fixedGuardGapWarnings(doctor,dates){
+  const gap=genRule("minRestDays"), batch=new Set(dates), others=[], out=[];
+  (state.fixed||[]).forEach(x=>{if(x?.doctor===doctor&&x.date)others.push(x.date);});
+  Object.values(state.planning||{}).flat().forEach(x=>{if(x?.doctor===doctor&&x.date)others.push(x.date);});
+  for(const d of dates){
+    const dd=dateFromISO(d);
+    for(const o of others){
+      if(batch.has(o))continue;
+      const n=Math.round(Math.abs(dateFromISO(o)-dd)/86400000);
+      if(n>0&&n<gap)out.push(`${doctor} : garde le ${o}, à ${n} jour(s) de la G/F du ${d}`);
+    }
+  }
+  return [...new Set(out)].slice(0,6);
+}
+function loadGenRules(){
+  const set=(id,val)=>{const el=document.getElementById(id); if(el&&document.activeElement!==el)el.value=val;};
+  set("ruleMinRest",genRule("minRestDays")); set("ruleEquityStart",genRule("equityTrackingStart")); set("ruleSpreadWarn",genRule("spreadWarn"));
+}
+function saveGenRules(){
+  if(!isAdmin())return alert("Accès réservé aux administrateurs.");
+  state.settings=state.settings||{};
+  const g=Math.round(Number(document.getElementById("ruleMinRest").value));
+  state.settings.minRestDays=Number.isFinite(g)?Math.min(14,Math.max(2,g)):7;
+  const k=normalizeDateKey(document.getElementById("ruleEquityStart").value);
+  if(k)state.settings.equityTrackingStart=k;
+  const w=Number(document.getElementById("ruleSpreadWarn").value);
+  state.settings.spreadWarn=Number.isFinite(w)?Math.min(20,Math.max(0,w)):3;
+  save(); loadGenRules();
+}
+function renderPlanningBalance(src,per,h){
+  const box=document.getElementById("planningBalance"); if(!box)return;
+  if(!isAdmin()||!src||!per){box.innerHTML="";return;}
+  const a=iso(per.start), b=iso(per.end), pts={};
+  state.doctors.filter(d=>d.active).forEach(d=>{
+    const away=(state.absences||[]).some(x=>x.doctor===d.name&&absenceTypeExcludedFromEquity(x.type)&&normalizeDateKey(x.start)<=a&&normalizeDateKey(x.end)>=b);
+    if(!away)pts[d.name]=0;
+  });
+  const add=x=>{if(!x?.doctor||!x.date||x.date<a||x.date>b||!(x.doctor in pts))return; pts[x.doctor]+=guardPoints(x.type);};
+  Object.values(src.planning||{}).flat().forEach(add);
+  (src.fixed||[]).filter(x=>["G","F"].includes(x.type)).forEach(add);
+  const names=Object.keys(pts), vals=names.map(n=>pts[n]);
+  if(!names.length){box.innerHTML="";return;}
+  const mn=Math.min(...vals), mx=Math.max(...vals), spread=mx-mn, avg=vals.reduce((x,y)=>x+y,0)/vals.length;
+  const who=v=>names.filter(n=>pts[n]===v).slice(0,4).map(escapeHtml).join(", ")+(names.filter(n=>pts[n]===v).length>4?"…":"");
+  const warnAt=genRule("spreadWarn"), minGap=genRule("minRestDays");
+  const fmt=ds=>ds.slice(8,10)+"/"+ds.slice(5,7);
+  const pairs=closeGuardPairs(src,per,minGap);
+  let html=`<div class="${spread>warnAt?"warn":"ok"}" style="margin-top:6px"><b>Équilibre de la charge (période affichée)</b><br>`+
+    `Minimum : ${mn} pt(s) (${who(mn)}) • Maximum : ${mx} pt(s) (${who(mx)}) • Écart : <b>${spread}</b> pt(s) • Moyenne : ${avg.toFixed(1)}`;
+  if(spread>warnAt)html+=`<br>⚠ L'écart dépasse le seuil de ${warnAt} point(s).`;
+  if(pairs.length){
+    html+=`<br>Gardes à moins de ${minGap} jours d'écart : `+pairs.slice(0,4).map(p=>`${escapeHtml(p.doctor)} ${fmt(p.from)}→${fmt(p.to)} (${p.days} j)`).join(" • ")+(pairs.length>4?` • +${pairs.length-4} autre(s)`:"");
+  }else{
+    html+=`<br>Toutes les gardes respectent l'écart minimum de ${minGap} jours.`;
+  }
+  const cellsBy={}, fixedBy=periodFixedByDoc(per,src.fixed), over=[], repeat=[];
+  Object.values(src.planning||{}).flat().forEach(x=>{ if(x?.doctor&&x.date&&x.date>=a&&x.date<=b&&(x.type==="J"||x.type==="N"))(cellsBy[x.doctor]=cellsBy[x.doctor]||[]).push(x); });
+  for(const nm of names){
+    const doc=state.doctors.find(d=>d.name===nm), cs=cellsBy[nm]||[];
+    const ev=guardEventCount(cs,fixedBy[nm]||[]);
+    if(doc&&ev>guardCap(doc))over.push(`${escapeHtml(nm)} (${ev})`);
+    if(maxSameWeekday(cs)>=3)repeat.push(escapeHtml(nm));
+  }
+  html+=over.length?`<br>⚠ Plus de gardes que prévu (3, ou 4 en J seul) : ${over.join(", ")}`:`<br>Nombre de gardes : aucun médecin au-dessus de 3 gardes (4 en J seul).`;
+  html+=repeat.length?`<br>⚠ 3 gardes ou plus le même jour de la semaine : ${repeat.join(", ")}`:`<br>Variété : aucun médecin n'a 3 gardes le même jour de la semaine.`;
+  if(h&&h.gapUsed&&h.gapSetting&&h.gapUsed<h.gapSetting)html+=`<br>ℹ À la génération, l'écart a dû être ramené à ${h.gapUsed} jour(s) (impossible de couvrir tous les postes avec ${h.gapSetting} jours).`;
+  html+=`</div>`;
+  box.innerHTML=html;
+}
 function canAssign(doc,date,type,planning){
   if(!doc.active)return false;
   const start=normalizeDateKey(doc.participationStart);
@@ -1887,10 +2070,8 @@ function canAssign(doc,date,type,planning){
     const end=endedAbs.reduce((latest,a)=>{const d=dateFromISO(a.end);return d>latest?d:latest;},dateFromISO(endedAbs[0].end));
     if((date-end)/36e5<48)return false;
   }
-  let prev=new Date(date); prev.setDate(prev.getDate()-1);
-  if(planning[iso(prev)]?.some(x=>x.doctor===doc.name) || fixedOn(doc,prev))return false;
-  const last=lastGuardDate(doc,date,planning);
-  if(last && (date-last)/36e5<48)return false;
+  // Écart minimum entre deux gardes du même médecin (réglable, 7 jours par défaut ; jamais moins de 2).
+  if(gapConflict(doc,date,planning,currentMinGap()))return false;
   return true;
 }
 function validateFixedGuard(doctor,date){
@@ -2071,7 +2252,11 @@ function absenceTypeExcludedFromEquity(type){
   return t==="MALADIE LONGUE DURÉE" || t==="CONGÉ DE MATERNITÉ";
 }
 function effectiveParticipationDays(doc,periodEnd){
-  const startKey=normalizeDateKey(doc?.participationStart)||"2000-01-01";
+  // L'équité est mesurée depuis le début du suivi dans l'application : une date d'intégration
+  // ancienne ne doit pas faire croire qu'un médecin « n'a rien fait » depuis des années.
+  const intKey=normalizeDateKey(doc?.participationStart)||"2000-01-01";
+  const trackKey=genRule("equityTrackingStart");
+  const startKey=intKey>trackKey?intKey:trackKey;
   const endKey=iso(periodEnd);
   if(!startKey||!endKey||startKey>endKey)return 0;
   let start=dateFromISO(startKey), end=dateFromISO(endKey);
@@ -2105,7 +2290,7 @@ function candidateScore(doc,type,c,monthly,date,planning){
   // L'équité réelle est prioritaire : comparer une charge normalisée par les
   // jours réellement participables, et non le nombre brut de jours précédant
   // l'intégration. Le médecin arrivé tard ne doit jamais "rattraper" le passé.
-  return rate*10000000 + total*1000 + month*20 + weeklyRepeat*100 + shiftBalance*20 + imbalance*5;
+  return rate*10000000 + total*1000 + month*20 + weeklyRepeat*100 + shiftBalance*20 + imbalance*5 + sameWeekdayCount(doc,date,planning)*60;
 }
 function recoveryDeltaFor(planning, absences){
   const delta={};
@@ -2312,10 +2497,19 @@ function generateCore(){
     // ces deux types.
     const best=ranked[0];
     const eligibleBand=ranked.filter(r=>
-      r.total<=best.total+2 && r.month<=best.month+2
+      r.total<=best.total+1 && r.month<=best.month+1
     );
     const targetPool=eligibleBand.filter(r=>r.missingShift);
-    const pool=(targetPool.length?targetPool:eligibleBand.length?eligibleBand:ranked)
+    // Priorité des J aux médecins « J uniquement » (ils ne peuvent rien d'autre) : tant qu'ils sont
+    // dans la bande de charge, qu'ils n'ont pas atteint leur plafond de gardes et que ce J ne leur ferait
+    // pas un 3e même jour de la semaine, ils passent avant les médecins J+N (soulagés sur les jours).
+    const jOnlyPool=(type==="J")?eligibleBand.filter(r=>{
+      if(String(r.doc.shift||"BOTH").toUpperCase()!=="J")return false;
+      const mine=Object.values(st.planning||{}).flat().filter(x=>x?.doctor===r.doc.name&&(x.type==="J"||x.type==="N")).length;
+      return mine<guardCap(r.doc)-1+((fixedByDoc[r.doc.name]||[]).length?0:1)
+        && sameWeekdayCount(r.doc,date,st.planning)<2;
+    }):[];
+    const pool=(jOnlyPool.length?jOnlyPool:targetPool.length?targetPool:eligibleBand.length?eligibleBand:ranked)
       .slice(0,Math.min(6,ranked.length));
 
     // Tirage pondéré parmi les meilleurs candidats : la génération reste
@@ -2360,6 +2554,7 @@ function generateCore(){
     return st;
   }
 
+  const fixedByDoc=periodFixedByDoc(per,state.fixed);
   function finalMetric(st){
     const missing=(st.missing||[]).length;
     // Repos obligatoire : toute garde à moins de 48 h d'une autre garde
@@ -2368,12 +2563,12 @@ function generateCore(){
     for(const d of active){
       const ds=Object.values(st.planning||{}).flat().filter(x=>x?.doctor===d.name&&x?.date).map(x=>dateFromISO(x.date)).sort((a,b)=>a-b);
       for(let i=1;i<ds.length;i++){
-        if((ds[i]-ds[i-1])/36e5<48) restSeen[d.name]=(restSeen[d.name]||0)+1;
+        if(Math.round((ds[i]-ds[i-1])/86400000)<currentMinGap()) restSeen[d.name]=(restSeen[d.name]||0)+1;
       }
       const fds=state.fixed.filter(x=>x?.doctor===d.name&&x?.date).map(x=>dateFromISO(x.date));
       for(const a of ds) for(const b of fds){
-        const h=Math.abs(a-b)/36e5;
-        if(h>0&&h<48) restSeen[d.name]=(restSeen[d.name]||0)+1;
+        const nd=Math.round(Math.abs(a-b)/86400000);
+        if(nd>0&&nd<currentMinGap()) restSeen[d.name]=(restSeen[d.name]||0)+1;
       }
     }
     const restCount=Object.values(restSeen).reduce((a,b)=>a+b,0);
@@ -2405,8 +2600,18 @@ function generateCore(){
     const mean=loads.length?loads.reduce((a,b)=>a+b,0)/loads.length:0;
     const meanM=monthLoads.length?monthLoads.reduce((a,b)=>a+b,0)/monthLoads.length:0;
     // Equité proportionnelle à la participation réelle, puis charge mensuelle normalisée.
-    metric += loads.reduce((s,x)=>s+(x-mean)**2,0)*100000000;
-    metric += monthLoads.reduce((s,x)=>s+(x-meanM)**2,0)*50000;
+    // Les taux (points / jours) sont ramenés en « points équivalents » (× jours moyens) :
+    // le poids de l'équité ne dépend plus de la durée de participation.
+    const avgDays=active.length?active.reduce((s,d)=>s+Math.max(1,effectiveParticipationDays(d,per.end)),0)/active.length:1;
+    const scale2=avgDays*avgDays;
+    metric += loads.reduce((s,x)=>s+(x-mean)**2,0)*scale2*3000;
+    metric += monthLoads.reduce((s,x)=>s+(x-meanM)**2,0)*scale2*3;
+    // Variété : pas 3 gardes le même jour de la semaine, pas de garde exactement 7 jours après, pas trop de gardes.
+    for(const d of active){
+      const cs=[];
+      for(const arr of Object.values(st.planning||{})) for(const x of arr){ if(x&&x.doctor===d.name&&(x.type==="J"||x.type==="N")) cs.push(x); }
+      metric += personalLoadCost(d,cs,fixedByDoc[d.name]||[]);
+    }
 
     // OBJECTIF J+N = SOUPLE et SUBORDONNE A L'EQUITE.
     // On ne pénalise que légèrement l'absence d'un J ou d'un N chez un
@@ -2419,15 +2624,15 @@ function generateCore(){
     const minBothLoad=bothLoads.length?Math.min(...bothLoads.map(x=>x.load)):0;
     for(const item of bothLoads){
       const d=item.d, x=st.counts[d.name]||{};
-      const alreadyHeavy=item.load>minBothLoad+2;
+      const alreadyHeavy=item.load>minBothLoad;
       if(!alreadyHeavy){
         if((x.J||0)===0){
           const possible=dates.some(dt=>isEligibleForType(d,"J") && canAssign(d,dt,"J",st.planning));
-          if(possible) metric+=2500;
+          if(possible) metric+=25;
         }
         if((x.N||0)===0){
           const possible=dates.some(dt=>isEligibleForType(d,"N") && canAssign(d,dt,"N",st.planning));
-          if(possible) metric+=2500;
+          if(possible) metric+=25;
         }
       }
       metric += workload(x)*0.01;
@@ -2436,6 +2641,148 @@ function generateCore(){
     // pratiquement équivalents et rend les régénérations réellement variées.
     metric += Math.random()*0.5;
     return metric;
+  }
+
+  // Passe d'optimisation : après le meilleur essai, déplace ou échange des gardes J/N entre médecins
+  // pour (1) rapprocher les charges, (2) éviter 3 gardes le même jour de la semaine et (3) limiter le
+  // nombre de gardes par médecin. Un changement n'est gardé que si toutes les règles restent respectées
+  // et si le coût global diminue. Les G/F saisies et les gardes modifiées à la main ne sont jamais déplacées.
+  function rebalancePass(st,perRef,docs){
+    const docBy={}, days={}; docs.forEach(d=>{docBy[d.name]=d;days[d.name]=Math.max(1,effectiveParticipationDays(d,perRef.end));});
+    const n=docs.length||1;
+    const avgDays=docs.reduce((a,d)=>a+days[d.name],0)/n;
+    const eqW=avgDays*avgDays*3000;
+    const pts=nm=>workload(st.counts[nm]||{});
+    const wt=t=>t==="N"?2:1;
+    const isFixedCell=x=>(state.fixed||[]).some(f=>f.doctor===x.doctor&&f.date===x.date&&f.type===x.type);
+    const without=list=>{const pl={};for(const k of Object.keys(st.planning))pl[k]=st.planning[k].filter(x=>!list.includes(x));return pl;};
+    const bump=(name,type,k)=>{
+      for(const bag of [st.counts,st.monthly]){
+        if(!bag[name])bag[name]={J:0,N:0,G:0,F:0,total:0};
+        bag[name][type]=(bag[name][type]||0)+k;
+        if(bag===st.counts)bag[name].total=(bag[name].total||0)+k;
+      }
+    };
+    const canTake=(L,x,pw)=>{
+      if(!isEligibleForType(L,x.type))return false;
+      if((pw[x.date]||[]).some(y=>y.doctor===L.name))return false;
+      return canAssign(L,dateFromISO(x.date),x.type,pw);
+    };
+    let moves=0;
+    for(let iter=0;iter<200;iter++){
+      const cells={}, pc0={}, r={};
+      docs.forEach(d=>{cells[d.name]=[];});
+      for(const arr of Object.values(st.planning))for(const x of arr){if(x&&cells[x.doctor]&&(x.type==="J"||x.type==="N"))cells[x.doctor].push(x);}
+      let S1=0,S2=0;
+      docs.forEach(d=>{
+        r[d.name]=pts(d.name)/days[d.name]; S1+=r[d.name]; S2+=r[d.name]*r[d.name];
+        pc0[d.name]=personalLoadCost(d,cells[d.name].map(x=>({date:x.date,type:x.type})),fixedByDoc[d.name]||[]);
+      });
+      const v0=S2-S1*S1/n;
+      const movable=nm=>cells[nm].filter(x=>!isFixedCell(x));
+      const pers=(nm,remove,add)=>{
+        const cs=cells[nm].filter(x=>x!==remove).map(x=>({date:x.date,type:x.type}));
+        if(add)cs.push({date:add.date,type:add.type});
+        return personalLoadCost(docBy[nm],cs,fixedByDoc[nm]||[]);
+      };
+      const order=docs.slice().sort((a,b)=>r[b.name]-r[a.name]);
+      const donors=new Set(order.filter(d=>movable(d.name).length>0).slice(0,8).map(d=>d.name));
+      const problem=docs.filter(d=>pc0[d.name]>0&&movable(d.name).length>0).map(d=>d.name);
+      problem.forEach(nm=>donors.add(nm));
+      const receivers=new Set(order.slice().reverse().slice(0,8).map(d=>d.name));
+      let best=null, bestGain=1e-9;
+      const tryPair=(X,Y)=>{
+        if(X===Y)return;
+        const dX=days[X],dY=days[Y];
+        for(const a of movable(X)){
+          // transfert simple X -> Y
+          {
+            const net=wt(a.type);
+            const rX=r[X]-net/dX, rY=r[Y]+net/dY;
+            const S1n=S1+net*(1/dY-1/dX), S2n=S2-r[X]*r[X]-r[Y]*r[Y]+rX*rX+rY*rY;
+            const gain=(v0-(S2n-S1n*S1n/n))*eqW+(pc0[X]+pc0[Y]-pers(X,a,null)-pers(Y,null,a));
+            if(gain>bestGain){
+              const pw=without([a]);
+              if(canTake(docBy[Y],a,pw)){
+                const g2=gain-100*weeklyRepeatPenalty(docBy[Y],dateFromISO(a.date),a.type,pw);
+                if(g2>bestGain){bestGain=g2;best={kind:"move",a,X,Y};}
+              }
+            }
+          }
+          // échange X <-> Y
+          for(const b of movable(Y)){
+            const net=wt(a.type)-wt(b.type);
+            const rX=r[X]-net/dX, rY=r[Y]+net/dY;
+            const S1n=S1+net*(1/dY-1/dX), S2n=S2-r[X]*r[X]-r[Y]*r[Y]+rX*rX+rY*rY;
+            const gain=(v0-(S2n-S1n*S1n/n))*eqW+(pc0[X]+pc0[Y]-pers(X,a,b)-pers(Y,b,a));
+            if(gain>bestGain){
+              if(!isEligibleForType(docBy[X],b.type)||!isEligibleForType(docBy[Y],a.type))continue;
+              const pw=without([a,b]);
+              if(canTake(docBy[Y],a,pw)&&canTake(docBy[X],b,pw)){bestGain=gain;best={kind:"swap",a,b,X,Y};}
+            }
+          }
+        }
+      };
+      for(const X of donors)for(const Y of receivers)tryPair(X,Y);
+      for(const X of problem)for(const d of docs)tryPair(X,d.name);
+      if(!best){
+        // Réarrangement en deux temps pour un médecin en retard de points (ex. médecin « J uniquement ») :
+        // il échange d'abord une de ses gardes avec un autre médecin (même poids) pour libérer de la place,
+        // puis reçoit une garde d'un médecin plus chargé. Gardé seulement si le coût global baisse.
+        const lowNames=order.slice().reverse().slice(0,3).map(d=>d.name);
+        const mk=x=>({date:x.date,type:x.type});
+        for(const Y of lowNames){
+          for(const dx of docs){
+            const X=dx.name;
+            if(X===Y||movable(X).length===0)continue;
+            for(const a of movable(X)){
+              if(!isEligibleForType(docBy[Y],a.type))continue;
+              const net=wt(a.type);
+              const rX=r[X]-net/days[X], rY=r[Y]+net/days[Y];
+              const S1n=S1+net*(1/days[Y]-1/days[X]), S2n=S2-r[X]*r[X]-r[Y]*r[Y]+rX*rX+rY*rY;
+              const eq=(v0-(S2n-S1n*S1n/n))*eqW;
+              if(eq<=0)continue;
+              for(const c of movable(Y)){
+                for(const dz of docs){
+                  const Z=dz.name;
+                  if(Z===X||Z===Y)continue;
+                  for(const d of movable(Z)){
+                    if(wt(d.type)!==wt(c.type)||d.date===a.date)continue;
+                    if(!isEligibleForType(docBy[Y],d.type)||!isEligibleForType(docBy[Z],c.type))continue;
+                    const pY=personalLoadCost(docBy[Y],cells[Y].filter(x=>x!==c).map(mk).concat([mk(d),mk(a)]),fixedByDoc[Y]||[]);
+                    const pZ=personalLoadCost(docBy[Z],cells[Z].filter(x=>x!==d).map(mk).concat([mk(c)]),fixedByDoc[Z]||[]);
+                    const gain=eq+(pc0[X]+pc0[Y]+pc0[Z]-pers(X,a,null)-pY-pZ);
+                    if(gain<=bestGain)continue;
+                    const pw=without([a,c,d]);
+                    if(!canTake(docBy[Z],c,pw)||!canTake(docBy[Y],d,pw))continue;
+                    const pw2={...pw}; pw2[d.date]=(pw2[d.date]||[]).concat([{doctor:Y,type:d.type,date:d.date}]);
+                    if(!canTake(docBy[Y],a,pw2))continue;
+                    bestGain=gain; best={kind:"chain",a,c,d,X,Y,Z};
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if(!best)break;
+      if(best.kind==="chain"){
+        const {a,c,d,X,Y,Z}=best;
+        a.doctor=Y; c.doctor=Z; d.doctor=Y;
+        bump(X,a.type,-1); bump(Y,a.type,1);
+        bump(Y,c.type,-1); bump(Z,c.type,1);
+        bump(Z,d.type,-1); bump(Y,d.type,1);
+      }else if(best.kind==="move"){
+        const a=best.a; a.doctor=best.Y;
+        bump(best.X,a.type,-1); bump(best.Y,a.type,1);
+      }else{
+        const {a,b}=best; a.doctor=best.Y; b.doctor=best.X;
+        bump(best.X,a.type,-1); bump(best.Y,a.type,1);
+        bump(best.Y,b.type,-1); bump(best.X,b.type,1);
+      }
+      moves++;
+    }
+    return moves;
   }
 
   const initial={
@@ -2447,14 +2794,30 @@ function generateCore(){
   // selon les objectifs ci-dessus. Ainsi la génération reste aléatoire tout en
   // étant beaucoup plus robuste qu'un simple tirage aléatoire.
   const attempts=Math.min(700,Math.max(220,active.length*35));
-  let best=null, bestMetric=Infinity;
-  for(let i=0;i<attempts;i++){
-    const candidate=expandRandom(initial);
-    const metric=finalMetric(candidate);
-    if(metric<bestMetric){bestMetric=metric;best=candidate;}
-    // Si la couverture est parfaite et que la charge est déjà très équilibrée,
-    // quelques centaines d'essais suffisent généralement.
-    if((candidate.missing||[]).length===0 && i>120 && bestMetric<1000 && Math.random()<0.03) break;
+  const gapSetting=genRule("minRestDays");
+  let best=null, bestMetric=Infinity, gapUsed=gapSetting, rebalanceMoves=0;
+  genNeighborGuards=collectNeighborGuards(per);
+  try{
+    // Écart minimum réglé (7 j par défaut). Si la couverture complète est impossible, repli
+    // progressif 6, 5, 4, 3, 2 jours (jamais moins de 2) ; le repli est signalé à l'écran.
+    for(let level=gapSetting; level>=2; level--){
+      genGapOverride=level;
+      const tries=(level===gapSetting)?attempts:Math.max(100,Math.round(attempts/4));
+      let lvlBest=null, lvlMetric=Infinity;
+      for(let i=0;i<tries;i++){
+        const candidate=expandRandom(initial);
+        const metric=finalMetric(candidate);
+        if(metric<lvlMetric){lvlMetric=metric;lvlBest=candidate;}
+        // Si la couverture est parfaite et que la charge est déjà très équilibrée,
+        // quelques centaines d'essais suffisent généralement.
+        if((candidate.missing||[]).length===0 && i>120 && lvlMetric<8000 && Math.random()<0.03) break;
+      }
+      best=lvlBest; bestMetric=lvlMetric; gapUsed=level;
+      if(lvlBest && (lvlBest.missing||[]).length===0) break;
+    }
+    if(best) rebalanceMoves=rebalancePass(best,per,active);
+  } finally {
+    genGapOverride=null; genNeighborGuards=[];
   }
 
   // Sécurité : si aucun essai n'a été construit, revenir à l'état initial.
@@ -2504,19 +2867,19 @@ function generateCore(){
   for(const d of active){
     const datesDoc=Object.values(planning).flat().filter(x=>x?.doctor===d.name&&x?.date).map(x=>dateFromISO(x.date)).sort((a,b)=>a-b);
     for(let i=1;i<datesDoc.length;i++){
-      const hours=(datesDoc[i]-datesDoc[i-1])/36e5;
-      if(hours<48) restViolations.push(`${d.name} : ${iso(datesDoc[i-1])} → ${iso(datesDoc[i])}`);
+      const nd=Math.round((datesDoc[i]-datesDoc[i-1])/86400000);
+      if(nd<gapUsed) restViolations.push(`${d.name} : ${iso(datesDoc[i-1])} → ${iso(datesDoc[i])}`);
     }
     const fixedDoc=state.fixed.filter(x=>x.doctor===d.name&&x.date).map(x=>dateFromISO(x.date));
     for(const a of datesDoc){
       for(const b of fixedDoc){
-        const hours=Math.abs(a-b)/36e5;
-        if(hours>0 && hours<48) restViolations.push(`${d.name} : ${iso(a)} → garde fixe ${iso(b)}`);
+        const nd=Math.round(Math.abs(a-b)/86400000);
+        if(nd>0 && nd<gapUsed) restViolations.push(`${d.name} : ${iso(a)} → garde fixe ${iso(b)}`);
       }
     }
   }
   if(restViolations.length){
-    missing.push(`Repos insuffisant : ${restViolations.slice(0,8).join(" • ")}`);
+    missing.push(`Écart insuffisant entre gardes (< ${gapUsed} j) : ${restViolations.slice(0,8).join(" • ")}`);
   }
   if(absenceViolations.length){
     missing.push(`Conflit absence/récupération : ${absenceViolations.slice(0,12).join(" • ")}`);
@@ -2545,7 +2908,8 @@ function generateCore(){
     period:{start:iso(per.start),end:iso(per.end),type:per.type,weeks:per.weeks||1},
     includeInEquity:false,confirmed:false,currentGeneration:true,
     generationNumber:nextGeneration,
-    label:`Génération ${nextGeneration}`,generatedAt:generationAt,generatedAtISO:Date.now()
+    label:`Génération ${nextGeneration}`,generatedAt:generationAt,generatedAtISO:Date.now(),
+    gapUsed:gapUsed,gapSetting:gapSetting
   };
   state.planning=planning;
   state.planningGeneratedAt=Date.now();
@@ -2584,7 +2948,14 @@ function generateCore(){
     document.getElementById('genMessage').innerHTML=
       `<div class="ok"><b>Planning généré sans conflit.</b><br>`+
       `Chaque jour ouvrable comporte 1 J + 1 N. Écart de charge pondérée : ${spread} point(s).<br>`+
-      `<small>J=1 • N=2 • G=2 • F=2. Le planning reste un brouillon jusqu'à validation.</small></div>`;
+      `<small>J=1 • N=2 • G=3 • F=3. Le planning reste un brouillon jusqu'à validation.</small></div>`;
+  }
+  if(gapUsed<gapSetting){
+    const close=closeGuardPairs({planning:planning,fixed:state.fixed},per,gapSetting);
+    const fm=ds=>ds.slice(8,10)+"/"+ds.slice(5,7);
+    document.getElementById('genMessage').innerHTML+=`<div class="warn" style="margin-top:8px"><b>Écart minimum de ${gapSetting} jours impossible à respecter partout.</b><br>`+
+      `Il a été ramené à ${gapUsed} jour(s) pour couvrir tous les postes.`+
+      (close.length?`<br>Gardes concernées : ${close.slice(0,8).map(p=>`${escapeHtml(p.doctor)} ${fm(p.from)}→${fm(p.to)} (${p.days} j)`).join(" • ")}${close.length>8?` • +${close.length-8} autre(s)`:""}`:"")+`</div>`;
   }
   // Affichage automatique du planning nouvellement généré.
   // On fixe d'abord la vue courante, puis on rafraîchit les composants.
@@ -3150,6 +3521,7 @@ function renderPlanning(source,periodOverride){
     updatePlanningDeleteButton(false);
     document.getElementById("planningTable").innerHTML="<div class='hint' style='padding:15px'>Aucun planning à afficher.</div>";
     document.getElementById("planningTitle").textContent="";
+    const bal0=document.getElementById("planningBalance"); if(bal0)bal0.innerHTML="";
     renderHistorySelect(); renderDoctorHistorySelect(); renderStats();
     return;
   }
@@ -3158,6 +3530,7 @@ function renderPlanning(source,periodOverride){
   html+="</tr></thead><tbody>";
   state.doctors.filter(d=>d.active).forEach(doc=>{html+=`<tr><td class='name'><b>${escapeHtml(doc.name)}</b></td>`;for(const dt of datesBetween(per.start,per.end)){let v=cellFor(doc.name,dt,src);let attrs=editable?`data-edit-name="${encodeURIComponent(doc.name)}" data-edit-date="${iso(dt)}"`:'';html+=`<td class='${cls(v)}' title='Cliquer pour modifier' ${attrs}>${editable?`<button type="button" class="cellEditBtn" onclick="editCell(this)">${escapeHtml(v||"")}</button>`:escapeHtml(v||"")}</td>`}html+="</tr>"});
   html+="</tbody></table>";document.getElementById("planningTable").innerHTML=html;
+  try{renderPlanningBalance(src,per,viewingHistory?state.planningHistory?.[activePlanningView.key]:state.planningHistory?.[per.key]);}catch(e){console.warn("Équilibre :",e);}
   updatePlanningDeleteButton(true);
   const currentHist=state.planningHistory?.[per.key]; const generatedAge=generatedAgeText(currentHist?.generatedAtISO || currentHist?.generatedAt); document.getElementById("planningTitle").textContent=(per.type==="month"?`${months[per.start.getMonth()]} ${per.start.getFullYear()}`:per.type==="week"?`Semaine du ${iso(per.start)} au ${iso(per.end)}`:`${per.weeks} semaines : ${iso(per.start)} au ${iso(per.end)}`)+(generatedAge?` — Généré ${generatedAge}`:"");
   // Pour un compte Médecin, conserver impérativement le planning historique sélectionné.
@@ -3430,20 +3803,18 @@ function deleteDisplayedPlanning(){
   const currentKey=getPeriodDates().key;
   const h=state.planningHistory?.[currentKey];
   const hasCurrent=Object.values(state.planning||{}).some(v=>Array.isArray(v)&&v.length>0);
-  const hasCurrentFixed=(state.fixed||[]).some(x=>x.date>=iso(getPeriodDates().start)&&x.date<=iso(getPeriodDates().end)&&["G","F"].includes(x.type));
-  if(!h && !hasCurrent && !hasCurrentFixed)return alert("Aucun planning actuel à supprimer.");
+  // Les gardes G/F saisies séparément (state.fixed) ne constituent pas un planning généré : elles ne comptent pas ici.
+  if(!h && !hasCurrent)return alert("Aucun planning actuel à supprimer.");
   const label=h?historyPeriodLabel(currentKey,h):"planning actuel";
   const linkedRequests=(state.exchangeRequests||[]).filter(r=>r.historyKey===currentKey).length;
-  const consequence=`\n\nLes ${linkedRequests} demande(s)/changement(s) liés à ce planning seront également supprimés de l’historique.`;
+  const consequence=`\n\nLes ${linkedRequests} demande(s)/changement(s) liés à ce planning seront également supprimés de l’historique.\nLes gardes G/F saisies séparément, ainsi que les congés, récupérations et indisponibilités, sont conservés.`;
   if(!confirm(`Supprimer le planning actuel : ${label} ?${consequence}`))return;
 
   // Le planning généré et son snapshot actuel sont supprimés.
+  // state.fixed (G/F saisies) et state.absences (congés/récup/indisp) ne sont PAS modifiés.
   delete state.planningHistory[currentKey];
   delete state.confirmedPlanningKeys[currentKey];
   removeExchangeRequestsForPlanning(currentKey);
-  const deletedPeriod=h?.period || {start:iso(getPeriodDates().start),end:iso(getPeriodDates().end)};
-  const deletedStart=deletedPeriod.start, deletedEnd=deletedPeriod.end;
-  state.fixed=(state.fixed||[]).filter(x=>!(x?.date>=deletedStart&&x?.date<=deletedEnd&&["G","F"].includes(x.type)));
   state.planning={};
   state.planningGeneratedAt=null;
   activePlanningView={type:"current",key:null};
@@ -3988,6 +4359,7 @@ function formatEntryCreatedAt(ts){
   return d.toLocaleDateString("fr-FR",{day:"2-digit",month:"2-digit",year:"numeric"})+" "+d.toLocaleTimeString("fr-FR",{hour:"2-digit",minute:"2-digit"});
 }
 function renderAll(){
+  try{loadGenRules();}catch(e){}
   const body=document.getElementById("teamBody");
   const c=counts();
   const ses=currentSession();
@@ -4872,8 +5244,8 @@ async function respondGuardChange(id,decision){
   if(allowJPlusN){
     changeWarnings.push(`⚠️ Avertissement : ${req.toDoctor} a déjà une garde ${existingTypeUp} le ${req.date} et cumulera J + N ce jour-là (24 h).`);
   }
-  if(last && Math.abs((targetDate-last)/36e5)<48){
-    changeWarnings.push(`⚠️ Avertissement : ${req.toDoctor} n’a pas 48 h de repos avant la garde du ${req.date}.`);
+  if(last && Math.round(Math.abs(targetDate-last)/86400000)<genRule("minRestDays")){
+    changeWarnings.push(`⚠️ Avertissement : ${req.toDoctor} a une autre garde à moins de ${genRule("minRestDays")} jours de la garde du ${req.date}.`);
   }
   if(hasNext){
     changeWarnings.push(`⚠️ Avertissement : ${req.toDoctor} a déjà une garde dans les 24 h suivant le ${req.date}.`);

@@ -1,4 +1,4 @@
-﻿const CACHE_NAME = 'tox-garde-pwa-v53';
+﻿const CACHE_NAME = 'tox-garde-pwa-v57';
 const APP_SHELL = [
   './',
   './index.html',

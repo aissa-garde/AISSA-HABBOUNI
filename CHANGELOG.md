@@ -1,3 +1,44 @@
+# CHANGELOG — soulager les médecins J+N : priorité des J aux médecins « J uniquement » (07/12/2026)
+
+Points, récupérations, écart de 7 jours, équité, G/F saisies, congés, suppression, synchronisation : inchangés.
+
+- **Priorité des J aux médecins « J uniquement »** : lors de l'attribution d'un J, ils passent avant les médecins J+N tant qu'ils sont dans la bande de charge, qu'ils n'ont pas atteint leur plafond de gardes (4) et que ce J ne leur ferait pas un 3e même jour de la semaine. Les médecins J+N sont ainsi soulagés sur les jours.
+- **Réarrangement en deux temps** dans la passe d'optimisation : un médecin en retard de points échange d'abord une garde pour libérer une date, puis reçoit une garde d'un médecin plus chargé. Gardé seulement si le coût global baisse ; toutes les règles dures restent respectées.
+- `sw.js` : cache v57.
+
+# CHANGELOG — variété des jours et nombre de gardes (06/12/2026)
+
+Points, récupérations, écart de 7 jours, équité, G/F saisies, congés, suppression, synchronisation : inchangés. Les nouvelles règles sont des **préférences souples** : jamais bloquantes, l'équité des points reste prioritaire.
+
+- **Variété des jours de la semaine** : le générateur évite 3 gardes J/N le même jour de la semaine (ex. trois vendredis) et les gardes exactement 7 jours après la précédente.
+- **Nombre de gardes** : plafond souple de 3 gardes par médecin (4 pour un médecin « J uniquement »). Un week-end G+G ou un férié sur deux jours compte pour une seule garde.
+- **Passe d'optimisation étendue** : transferts et échanges de gardes J/N qui tiennent compte, ensemble, des points, de la variété et du nombre de gardes ; toutes les règles dures (écart, absences, J/N uniquement, blocages de week-end, dates d'intégration) restent respectées.
+- **Encadré « Équilibre de la charge »** : deux lignes ajoutées (nombre de gardes, variété).
+- `sw.js` : cache v56.
+
+# CHANGELOG — écart de 7 jours, équité depuis le début du suivi, passe d'échanges (06/12/2026)
+
+Points J=1, N=2, G/F=3, récupérations, validation, synchronisation Supabase, comptes et congés : inchangés.
+
+- **Écart minimum entre deux gardes réglable (7 jours par défaut, jamais moins de 2)** dans « Générer le planning › Règles de génération ». Il remplace le 48 h écrit en dur (choix des candidats, score, contrôle final, avertissement des changements). Contrôle dans les deux sens, y compris avec les G/F saisies et les gardes validées du mois voisin.
+- **Repli signalé** : si la couverture complète est impossible, l'écart est réduit progressivement (6, 5, 4, 3, 2 jours) et l'écran indique les gardes concernées. L'écart utilisé est enregistré avec le planning.
+- **Équité mesurée depuis le « Début du suivi » (01/01/2027 par défaut)** : une date d'intégration ancienne ne fait plus croire qu'un médecin est « peu chargé ». La règle « aucune garde avant la date d'intégration » est conservée.
+- **Poids de l'équité indépendant de la durée de participation** (points équivalents). L'objectif « un J et un N pour chacun » devient un simple critère de départage.
+- **Passe d'échanges** après la génération : transferts et échanges J/N entre médecins chargés et moins chargés, uniquement si toutes les règles restent respectées et si l'écart de charge diminue. Les G/F saisies ne sont jamais déplacées.
+- **Encadré « Équilibre de la charge »** sous le planning (min / max / écart / gardes rapprochées) avec alerte au-delà du seuil réglable (3 points par défaut).
+- **Saisie d'une G/F** : confirmation si elle est à moins de l'écart minimum d'une autre garde du médecin (non bloquant).
+- Message de génération corrigé : G=3 • F=3.
+- `sw.js` : cache v55.
+
+# CHANGELOG — suppression d'un planning : les saisies sont conservées (06/12/2026)
+
+Aucune règle de points, aucun moteur d'équité, aucune génération modifiés.
+
+- **Supprimer le planning actuel** ne supprime plus les gardes **G/F saisies séparément** (`state.fixed`) de la période : elles restent et seront reprises comme contraintes à la prochaine génération.
+- Les **congés, récupérations et indisponibilités** (`state.absences`) n'ont jamais été supprimés et ne le sont toujours pas.
+- Message de confirmation complété pour l'indiquer ; le test « Aucun planning actuel à supprimer » ne compte plus les G/F seules comme un planning.
+- `sw.js` : cache v54.
+
 # CHANGELOG — correctif « Aucun planning à afficher » (09/10/2026)
 
 Aucune règle métier, aucun calcul, aucune donnée modifiés.
